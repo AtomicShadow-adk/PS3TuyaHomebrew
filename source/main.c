@@ -7,8 +7,8 @@
 #include <sys/socket.h>
 #include <sys/process.h>
 #include <net/net.h>
-#include <mbedtls/gcm.h>
-#include <mbedtls/md.h>
+#include <polarssl/gcm.h>
+#include <polarssl/sha256.h>
 #include "config.h"
 
 #define STATE_FILE "/dev_hdd0/xmlhost/lampara_estado.txt"
@@ -84,9 +84,8 @@ void enviar_comando_tuya_v35(int encender) {
         unsigned char iv[12] = {0,1,2,3,4,5,6,7,8,9,10,11};
         unsigned char ciphertext[16], tag[16];
 
-        mbedtls_gcm_context gcm;
-        mbedtls_gcm_init(&gcm);
-        mbedtls_gcm_setkey(&gcm, MBEDTLS_CIPHER_ID_AES, (const unsigned char *)LAMP_KEY, 128);
+        gcm_context gcm;
+        gcm_init(&gcm, POLARSSL_CIPHER_ID_AES, (const unsigned char *)LAMP_KEY, 128);
 
         unsigned char hdr[18] = {
             0x00, 0x00, 0x66, 0x99, 0x00, 0x00,
@@ -95,8 +94,8 @@ void enviar_comando_tuya_v35(int encender) {
             0x00, 0x00, 0x00, 0x2C
         };
 
-        mbedtls_gcm_crypt_and_tag(&gcm, MBEDTLS_GCM_ENCRYPT, 16, iv, 12,
-                                  hdr + 4, 14, client_nonce, ciphertext, 16, tag);
+        gcm_crypt_and_tag(&gcm, GCM_ENCRYPT, 16, iv, 12,
+                          hdr + 4, 14, client_nonce, ciphertext, 16, tag);
 
         unsigned char pkt1[66];
         memcpy(pkt1, hdr, 18);
@@ -111,21 +110,21 @@ void enviar_comando_tuya_v35(int encender) {
         int rlen = recv(sock, resp, sizeof(resp), 0);
 
         if (rlen >= 66) {
-            unsigned char server_nonce[16], rtag[16];
-            mbedtls_gcm_auth_decrypt(&gcm, 16, resp + 18, 12, resp + 4, 14,
-                                     resp + 46, 16, resp + 30, server_nonce, rtag);
+            unsigned char server_nonce[16];
+            gcm_auth_decrypt(&gcm, 16, resp + 18, 12, resp + 4, 14,
+                             resp + 46, 16, resp + 30, server_nonce);
 
             unsigned char xored[16], hmac_out[32], session_key[16];
             for (int i = 0; i < 16; i++) xored[i] = client_nonce[i] ^ server_nonce[i];
-            mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256),
-                            (const unsigned char *)LAMP_KEY, 16, xored, 16, hmac_out);
+            sha256_hmac((const unsigned char *)LAMP_KEY, 16, xored, 16, hmac_out, 0);
             memcpy(session_key, hmac_out, 16);
 
             unsigned char srv_hmac[32];
-            mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256),
-                            (const unsigned char *)LAMP_KEY, 16, server_nonce, 16, srv_hmac);
+            sha256_hmac((const unsigned char *)LAMP_KEY, 16, server_nonce, 16, srv_hmac, 0);
 
-            mbedtls_gcm_setkey(&gcm, MBEDTLS_CIPHER_ID_AES, session_key, 128);
+            gcm_free(&gcm);
+            gcm_init(&gcm, POLARSSL_CIPHER_ID_AES, session_key, 128);
+
             unsigned char hdr2[18] = {
                 0x00, 0x00, 0x66, 0x99, 0x00, 0x00,
                 0x00, 0x00, 0x00, 0x02,
@@ -133,8 +132,8 @@ void enviar_comando_tuya_v35(int encender) {
                 0x00, 0x00, 0x00, 0x3C
             };
             unsigned char enc_hmac[32], tag2[16], pkt2[82];
-            mbedtls_gcm_crypt_and_tag(&gcm, MBEDTLS_GCM_ENCRYPT, 32, iv, 12,
-                                      hdr2 + 4, 14, srv_hmac, enc_hmac, 16, tag2);
+            gcm_crypt_and_tag(&gcm, GCM_ENCRYPT, 32, iv, 12,
+                              hdr2 + 4, 14, srv_hmac, enc_hmac, 16, tag2);
             memcpy(pkt2, hdr2, 18);
             memcpy(pkt2 + 18, iv, 12);
             memcpy(pkt2 + 30, enc_hmac, 32);
@@ -165,8 +164,8 @@ void enviar_comando_tuya_v35(int encender) {
 
             unsigned char *enc_cmd = malloc(total_plain);
             unsigned char tag3[16];
-            mbedtls_gcm_crypt_and_tag(&gcm, MBEDTLS_GCM_ENCRYPT, total_plain, iv, 12,
-                                      hdr3 + 4, 14, plain, enc_cmd, 16, tag3);
+            gcm_crypt_and_tag(&gcm, GCM_ENCRYPT, total_plain, iv, 12,
+                              hdr3 + 4, 14, plain, enc_cmd, 16, tag3);
 
             int pkt3_len = 18 + 12 + total_plain + 16 + 4;
             unsigned char *pkt3 = malloc(pkt3_len);
@@ -184,7 +183,7 @@ void enviar_comando_tuya_v35(int encender) {
             free(enc_cmd);
             free(pkt3);
         }
-        mbedtls_gcm_free(&gcm);
+        gcm_free(&gcm);
     }
 
     close(sock);
