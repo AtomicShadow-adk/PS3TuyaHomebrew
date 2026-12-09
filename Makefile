@@ -7,10 +7,9 @@ BUILD		:= build
 SOURCES		:= source
 INCLUDES	:= include
 
-LIBS		:= -lmbedtls -lmbedx509 -lmbedcrypto -lnet -lsysutil -lio -lsysmodule
-
-CFLAGS		:= -g -O2 -Wall --std=gnu99
-LDFLAGS		:= -L$(PSL1GHT)/ppu/lib -L$(PORTLIBS)/ppu/lib
+CFLAGS		:= -g -O2 -Wall -m64 -mcpu=cell -I$(PSL1GHT)/ppu/include -I$(PORTLIBS)/ppu/include
+LDFLAGS		:= -m64 -L$(PSL1GHT)/ppu/lib -L$(PORTLIBS)/ppu/lib
+LIBS		:= -lpolarssl -lnet -lsysutil -lio -lsysmodule
 
 include $(PSL1GHT)/ppu_rules
 
