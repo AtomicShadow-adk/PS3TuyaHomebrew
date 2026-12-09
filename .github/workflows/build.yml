@@ -1,0 +1,40 @@
+name: Compilar PKG PS3
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: ps3dev/ps3dev:latest
+
+    steps:
+      - name: Descargar codigo del repositorio
+        uses: actions/checkout@v4
+
+      - name: Inyectar IP y Local Key desde JSON
+        run: |
+          python3 -c "
+          import json
+          with open('devices.json', encoding='utf-8') as f: devs = json.load(f)
+          with open('snapshot.json', encoding='utf-8') as f: snap = json.load(f)['devices']
+          d = devs[0]
+          s = next(x for x in snap if x['id'] == d['id'])
+          with open('include/config.h', 'w') as out:
+              out.write(f'#define LAMP_IP \"{s[\"ip\"]}\"\n')
+              out.write(f'#define LAMP_KEY \"{d[\"key\"]}\"\n')
+              out.write(f'#define LAMP_ID \"{d[\"id\"]}\"\n')
+          "
+
+      - name: Compilar EBOOT.BIN y empaquetar PKG
+        run: |
+          make pkg
+
+      - name: Subir PKG listo para descargar
+        uses: actions/upload-artifact@v4
+        with:
+          name: LamparaPS3-PKG
+          path: "*.pkg"
