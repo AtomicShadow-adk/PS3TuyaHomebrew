@@ -15,6 +15,18 @@ pkg:
 	cp lamp_off.png $(PKGFILES)/ICON0.PNG 2>/dev/null || true
 	cp lamp_on.png $(PKGFILES)/USRDIR/lamp_on.png 2>/dev/null || true
 	cp lamp_off.png $(PKGFILES)/USRDIR/lamp_off.png 2>/dev/null || true
-	fself.py -n $(TARGET).elf $(PKGFILES)/USRDIR/EBOOT.BIN
-	sfo.py --title "$(TITLE)" --appid "$(APPID)" -f /usr/local/ps3dev/bin/sfo.xml $(PKGFILES)/PARAM.SFO
-	pkg.py --contentid $(CONTENTID) $(PKGFILES)/ $(TARGET).pkg
+	@if command -v make_self_npdrm >/dev/null 2>&1; then \
+		make_self_npdrm $(TARGET).elf $(PKGFILES)/USRDIR/EBOOT.BIN $(CONTENTID); \
+	else \
+		python3 /usr/local/ps3dev/bin/fself.py -n $(TARGET).elf $(PKGFILES)/USRDIR/EBOOT.BIN; \
+	fi
+	@if command -v sfo.py >/dev/null 2>&1; then \
+		sfo.py --title "$(TITLE)" --appid "$(APPID)" -f /usr/local/ps3dev/bin/sfo.xml $(PKGFILES)/PARAM.SFO; \
+	else \
+		python3 /usr/local/ps3dev/bin/sfo.py --title "$(TITLE)" --appid "$(APPID)" -f /usr/local/ps3dev/bin/sfo.xml $(PKGFILES)/PARAM.SFO; \
+	fi
+	@if command -v pkg.py >/dev/null 2>&1; then \
+		pkg.py --contentid $(CONTENTID) $(PKGFILES)/ $(TARGET).pkg; \
+	else \
+		python3 /usr/local/ps3dev/bin/pkg.py --contentid $(CONTENTID) $(PKGFILES)/ $(TARGET).pkg; \
+	fi
