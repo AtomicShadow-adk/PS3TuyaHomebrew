@@ -15,18 +15,13 @@ pkg:
 	cp lamp_off.png $(PKGFILES)/ICON0.PNG 2>/dev/null || true
 	cp lamp_on.png $(PKGFILES)/USRDIR/lamp_on.png 2>/dev/null || true
 	cp lamp_off.png $(PKGFILES)/USRDIR/lamp_off.png 2>/dev/null || true
-	@if command -v make_self_npdrm >/dev/null 2>&1; then \
-		make_self_npdrm $(TARGET).elf $(PKGFILES)/USRDIR/EBOOT.BIN $(CONTENTID); \
-	else \
-		python3 /usr/local/ps3dev/bin/fself.py -n $(TARGET).elf $(PKGFILES)/USRDIR/EBOOT.BIN; \
-	fi
-	@if command -v sfo.py >/dev/null 2>&1; then \
-		sfo.py --title "$(TITLE)" --appid "$(APPID)" -f /usr/local/ps3dev/bin/sfo.xml $(PKGFILES)/PARAM.SFO; \
-	else \
-		python3 /usr/local/ps3dev/bin/sfo.py --title "$(TITLE)" --appid "$(APPID)" -f /usr/local/ps3dev/bin/sfo.xml $(PKGFILES)/PARAM.SFO; \
-	fi
-	@if command -v pkg.py >/dev/null 2>&1; then \
-		pkg.py --contentid $(CONTENTID) $(PKGFILES)/ $(TARGET).pkg; \
-	else \
-		python3 /usr/local/ps3dev/bin/pkg.py --contentid $(CONTENTID) $(PKGFILES)/ $(TARGET).pkg; \
-	fi
+	make_self_npdrm $(TARGET).elf $(PKGFILES)/USRDIR/EBOOT.BIN $(CONTENTID)
+	@echo "Herramientas disponibles:" && ls /usr/local/ps3dev/bin/
+	@SFO_BIN=$$(find /usr/local/ps3dev -type f \( -name "*sfo*" -o -name "*SFO*" \) | head -n 1); \
+	SFO_XML=$$(find /usr/local/ps3dev -name "sfo.xml" | head -n 1); \
+	PKG_BIN=$$(find /usr/local/ps3dev -type f \( -name "*pkg*" -o -name "*PKG*" \) | head -n 1); \
+	echo "Usando SFO=$$SFO_BIN XML=$$SFO_XML PKG=$$PKG_BIN"; \
+	$$SFO_BIN --title "$(TITLE)" --appid "$(APPID)" -f $$SFO_XML $(PKGFILES)/PARAM.SFO || $$SFO_BIN $(PKGFILES)/PARAM.SFO "$(TITLE)" "$(APPID)"; \
+	$$PKG_BIN --contentid $(CONTENTID) $(PKGFILES)/ $(TARGET).pkg || $$PKG_BIN $(CONTENTID) $(PKGFILES)/ $(TARGET).pkg
+
+
