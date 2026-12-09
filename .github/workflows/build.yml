@@ -9,7 +9,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     container:
-      image: ps3dev/ps3dev:latest
+      image: hldtux/ps3dev:latest
 
     steps:
       - name: Descargar codigo del repositorio
@@ -38,3 +38,4 @@ jobs:
         with:
           name: LamparaPS3-PKG
           path: "*.pkg"
+
