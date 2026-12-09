@@ -1,0 +1,57 @@
+{
+    "timestamp": 1796848912.0349507,
+    "devices": [
+        {
+            "id": "eb2f8c306e4648ae6dmyad",
+            "ip": "192.168.0.9",
+            "uuid": "986212d152d9d2a8",
+            "active": 2,
+            "encrypt": true,
+            "productKey": "key7mns87sngddch",
+            "token": true,
+            "wf_cfg": true,
+            "sl": 0,
+            "clientLink": 3,
+            "name": "",
+            "key": "",
+            "mac": "",
+            "ability": 0,
+            "dev_type": "default",
+            "origin": "broadcast",
+            "ver": "3.5"
+        },
+        {
+            "id": "ebe0f150870e640e53iaxf",
+            "ip": "192.168.0.13",
+            "uuid": "8176bf9a92380cb4",
+            "active": 2,
+            "encrypt": true,
+            "productKey": "key7mns87sngddch",
+            "token": true,
+            "wf_cfg": true,
+            "sl": 0,
+            "clientLink": 3,
+            "name": "L\u00e1mpara Joaqu\u00edn",
+            "key": "a4a9n$Jt1]9?/eYj",
+            "mac": "bc:35:1e:bb:15:64",
+            "ability": 0,
+            "dev_type": "default",
+            "err": "",
+            "type": "default",
+            "dps": {
+                "dps": {
+                    "20": false,
+                    "21": "colour",
+                    "22": 1000,
+                    "23": 884,
+                    "24": "000003e803e8",
+                    "25": "000e0d0000000000000000c80000",
+                    "26": 0,
+                    "34": false
+                }
+            },
+            "origin": "broadcast",
+            "ver": "3.5"
+        }
+    ]
+}
