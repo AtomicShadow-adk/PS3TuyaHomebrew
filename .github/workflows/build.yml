@@ -39,3 +39,8 @@ jobs:
           name: LamparaPS3-PKG
           path: "*.pkg"
 
+        uses: actions/upload-artifact@v4
+        with:
+          name: LamparaPS3-PKG
+          path: "*.pkg"
+
