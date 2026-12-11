@@ -1,199 +1,570 @@
+/*
+ * LamparaPS3 - alterna una bombilla Tuya (protocolo 3.5, AES-128-GCM) desde la PS3.
+ * Headless: sin graficos, sale al XMB con sysProcessExit(0).
+ *
+ * Handshake v3.5 (identico a TinyTuya, core/XenonDevice.py):
+ *   1) cmd 0x03  cliente -> lampara : client_nonce(16)            [clave = local_key]
+ *   2) cmd 0x04  lampara -> cliente : retcode(4)? server_nonce(16) HMAC(local_key, client_nonce)(32)
+ *   3) cmd 0x05  cliente -> lampara : HMAC(local_key, server_nonce)(32)  [clave = local_key]
+ *   clave de sesion = AES-GCM-ENCRYPT(local_key, iv=client_nonce[0:12], sin AAD,
+ *                                     client_nonce XOR server_nonce)[0:16]   (solo el ciphertext)
+ *   4) cmd 0x0D  cliente -> lampara : "3.5"+12*0x00 + JSON         [clave = sesion]
+ *
+ * Trama 6699: 00006699 | 0000 | seq(4) | cmd(4) | len(4) | iv(12) | cifrado | tag(16) | 00009966
+ *   len = 12 + len(cifrado) + 16 ; AAD del GCM = bytes 4..17 (14 bytes) de la cabecera.
+ */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <time.h>
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/process.h>
 #include <net/net.h>
 #include <polarssl/gcm.h>
 #include <polarssl/sha256.h>
 #include "config.h"
 
-#define STATE_FILE "/dev_hdd0/xmlhost/lampara_estado.txt"
-#define XML_FILE   "/dev_hdd0/xmlhost/lampara.xml"
+#ifndef LAMP_PORT
+#define LAMP_PORT 6668
+#endif
+#ifndef DIR_XMLHOST
+#define DIR_XMLHOST "/dev_hdd0/xmlhost/"
+#endif
 
-int obtener_y_alternar_estado(void) {
+#define STATE_FILE DIR_XMLHOST "lampara_estado.txt"
+#define XML_FILE   DIR_XMLHOST "lampara.xml"
+#define LOG_FILE   DIR_XMLHOST "lampara_log.txt"
+#define CMD_FILE   DIR_XMLHOST "lampara_cmd.txt" /* alternativa si webMAN no pasa argv */
+
+/* La clave debe medir exactamente 16 bytes (AES-128). Falla al compilar si no. */
+typedef char lamp_key_must_be_16_chars[(sizeof(LAMP_KEY) - 1 == 16) ? 1 : -1];
+
+#define HDR_LEN   18
+#define IV_LEN    12
+#define TAG_LEN   16
+#define TAIL_LEN  4
+#define MAX_FRAME 512
+
+#define CMD_SESS_KEY_START  0x03
+#define CMD_SESS_KEY_RESP   0x04
+#define CMD_SESS_KEY_FINISH 0x05
+#define CMD_CONTROL_NEW     0x0D
+
+/* ------------------------------------------------------------------ */
+/* Tiempo y log                                                        */
+/* ------------------------------------------------------------------ */
+#if defined(__powerpc64__) || defined(__powerpc__)
+#define TB_PER_MS 79800ULL /* timebase de la PS3: 79.8 MHz */
+static uint64_t timebase(void) {
+    uint64_t tb;
+    __asm__ volatile("mftb %0" : "=r"(tb));
+    return tb;
+}
+#else
+#define TB_PER_MS 1000000ULL /* host de pruebas: nanosegundos */
+static uint64_t timebase(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+#endif
+
+static FILE *g_log = NULL;
+static uint64_t g_t0 = 0;
+
+static void lg(const char *fmt, ...) {
+    va_list ap;
+    if (!g_log) return;
+    fprintf(g_log, "[%5lu ms] ", (unsigned long)((timebase() - g_t0) / TB_PER_MS));
+    va_start(ap, fmt);
+    vfprintf(g_log, fmt, ap);
+    va_end(ap);
+    fputc('\n', g_log);
+    fflush(g_log);
+}
+
+static void lg_hex(const char *label, const unsigned char *p, size_t n) {
+    size_t i, lim = n > 128 ? 128 : n;
+    if (!g_log) return;
+    fprintf(g_log, "[%5lu ms] %s (%lu bytes):", (unsigned long)((timebase() - g_t0) / TB_PER_MS),
+            label, (unsigned long)n);
+    for (i = 0; i < lim; i++) fprintf(g_log, " %02x", p[i]);
+    if (lim < n) fprintf(g_log, " ...");
+    fputc('\n', g_log);
+    fflush(g_log);
+}
+
+/* ------------------------------------------------------------------ */
+/* Utilidades                                                          */
+/* ------------------------------------------------------------------ */
+static void put_be32(unsigned char *p, uint32_t v) {
+    p[0] = (unsigned char)(v >> 24);
+    p[1] = (unsigned char)(v >> 16);
+    p[2] = (unsigned char)(v >> 8);
+    p[3] = (unsigned char)v;
+}
+
+static uint32_t get_be32(const unsigned char *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+/* Aleatorio "suficiente" (no hay /dev/urandom en la PS3): SHA-256 del timebase + contador. */
+static uint32_t g_ctr = 0;
+
+static void make_random(unsigned char *out, size_t n, const char *label) {
+    unsigned char in[24], h[32];
+    uint64_t tb = timebase();
+    uint32_t c = ++g_ctr;
+    size_t i;
+    memcpy(in, &tb, 8);
+    put_be32(in + 8, c);
+    memset(in + 12, 0, 12);
+    for (i = 0; label[i] && i < 12; i++) in[12 + i] = (unsigned char)label[i];
+    sha256(in, sizeof(in), h, 0);
+    memcpy(out, h, n);
+}
+
+/* ------------------------------------------------------------------ */
+/* AES-128-GCM (PolarSSL)                                              */
+/* ------------------------------------------------------------------ */
+static int gcm_seal(const unsigned char *key, const unsigned char *iv, const unsigned char *aad,
+                    size_t aad_len, const unsigned char *in, size_t len, unsigned char *out,
+                    unsigned char *tag) {
+    gcm_context ctx;
+    int r;
+    gcm_init(&ctx, POLARSSL_CIPHER_ID_AES, key, 128);
+    r = gcm_crypt_and_tag(&ctx, GCM_ENCRYPT, len, iv, IV_LEN, aad, aad_len, in, out, TAG_LEN, tag);
+    gcm_free(&ctx);
+    return r;
+}
+
+static int gcm_open(const unsigned char *key, const unsigned char *iv, const unsigned char *aad,
+                    size_t aad_len, const unsigned char *tag, const unsigned char *in, size_t len,
+                    unsigned char *out) {
+    gcm_context ctx;
+    int r;
+    gcm_init(&ctx, POLARSSL_CIPHER_ID_AES, key, 128);
+    r = gcm_auth_decrypt(&ctx, len, iv, IV_LEN, aad, aad_len, tag, TAG_LEN, in, out);
+    gcm_free(&ctx);
+    return r;
+}
+
+/* ------------------------------------------------------------------ */
+/* Tramas 6699                                                         */
+/* ------------------------------------------------------------------ */
+static int build_frame(unsigned char *out, size_t cap, uint32_t seq, uint32_t cmd,
+                       const unsigned char *key, const unsigned char *plain, size_t plen) {
+    size_t body = IV_LEN + plen + TAG_LEN;
+    size_t total = HDR_LEN + body + TAIL_LEN;
+    if (total > cap) return -1;
+
+    out[0] = 0x00; out[1] = 0x00; out[2] = 0x66; out[3] = 0x99;
+    out[4] = 0x00; out[5] = 0x00;
+    put_be32(out + 6, seq);
+    put_be32(out + 10, cmd);
+    put_be32(out + 14, (uint32_t)body);
+
+    make_random(out + HDR_LEN, IV_LEN, "iv"); /* IV distinto por trama */
+
+    if (gcm_seal(key, out + HDR_LEN, out + 4, 14, plain, plen, out + HDR_LEN + IV_LEN,
+                 out + HDR_LEN + IV_LEN + plen) != 0)
+        return -2;
+
+    out[total - 4] = 0x00; out[total - 3] = 0x00; out[total - 2] = 0x99; out[total - 1] = 0x66;
+    return (int)total;
+}
+
+/* Valida y descifra una trama completa. Devuelve largo del plaintext o <0. */
+static int open_frame(const unsigned char *f, size_t flen, const unsigned char *key,
+                      unsigned char *plain, size_t cap, uint32_t *cmd_out, uint32_t *seq_out) {
+    uint32_t body;
+    size_t plen;
+    if (flen < HDR_LEN + IV_LEN + TAG_LEN + TAIL_LEN) return -1;
+    if (f[0] || f[1] || f[2] != 0x66 || f[3] != 0x99) return -2;
+    body = get_be32(f + 14);
+    if (flen != (size_t)HDR_LEN + body + TAIL_LEN || body < IV_LEN + TAG_LEN) return -3;
+    if (f[flen - 4] || f[flen - 3] || f[flen - 2] != 0x99 || f[flen - 1] != 0x66) return -4;
+    plen = body - IV_LEN - TAG_LEN;
+    if (plen > cap) return -5;
+    if (cmd_out) *cmd_out = get_be32(f + 10);
+    if (seq_out) *seq_out = get_be32(f + 6);
+    if (gcm_open(key, f + HDR_LEN, f + 4, 14, f + HDR_LEN + IV_LEN + plen, f + HDR_LEN + IV_LEN,
+                 plen, plain) != 0)
+        return -6; /* tag GCM invalido: clave incorrecta o trama corrupta */
+    return (int)plen;
+}
+
+static int send_all(int s, const unsigned char *b, size_t n) {
+    size_t sent = 0;
+    while (sent < n) {
+        int r = send(s, b + sent, n - sent, 0);
+        if (r <= 0) return -1;
+        sent += (size_t)r;
+    }
+    return 0;
+}
+
+static int recv_all(int s, unsigned char *b, size_t n) {
+    size_t got = 0;
+    while (got < n) {
+        int r = recv(s, b + got, n - got, 0);
+        if (r <= 0) return -1; /* timeout o cierre */
+        got += (size_t)r;
+    }
+    return 0;
+}
+
+/* Lee exactamente una trama 6699. Devuelve su largo o <0. */
+static int recv_frame(int s, unsigned char *buf, size_t cap) {
+    uint32_t body;
+    size_t total;
+    if (recv_all(s, buf, HDR_LEN) != 0) return -1;
+    if (buf[0] || buf[1] || buf[2] != 0x66 || buf[3] != 0x99) return -2;
+    body = get_be32(buf + 14);
+    total = HDR_LEN + (size_t)body + TAIL_LEN;
+    if (body > 4096 || total > cap) return -3;
+    if (recv_all(s, buf + HDR_LEN, body + TAIL_LEN) != 0) return -1;
+    return (int)total;
+}
+
+/* ------------------------------------------------------------------ */
+/* Envia un set de DPs (JSON interno). Devuelve 0 = fallo, 1 = enviado, 2 = enviado y confirmado */
+/* ------------------------------------------------------------------ */
+static int tuya_send_dps(const char *dps_body) {
+    static const unsigned char *key = (const unsigned char *)LAMP_KEY;
+    unsigned char client_nonce[16], server_nonce[16], sess_key[16];
+    unsigned char frame[MAX_FRAME], plain[MAX_FRAME], tmp[16];
+    unsigned char hm[32], srv_hmac[32];
+    struct sockaddr_in addr;
+    struct timeval tv;
+    int sock, n, i, result = 0, got_resp = 0;
+    uint32_t cmd = 0;
+
+    lg("DPS: {%s} | IP %s:%d", dps_body, LAMP_IP, LAMP_PORT);
+
+    n = netInitialize();
+    lg("netInitialize() = %d", n);
+
+    sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (sock < 0) {
+        lg("ERROR: socket() fallo (%d)", sock);
+        netDeinitialize();
+        return 0;
+    }
+
+    tv.tv_sec = 2;
+    tv.tv_usec = 0;
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(LAMP_PORT);
+    inet_pton(AF_INET, LAMP_IP, &addr.sin_addr);
+
+    if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        lg("ERROR: connect() fallo - lampara apagada/IP incorrecta/otra app conectada (la bombilla acepta pocas conexiones TCP)");
+        goto done;
+    }
+    lg("TCP conectado");
+
+    /* ---- Paso 1: cmd 0x03, client_nonce, clave = local_key ---- */
+    make_random(client_nonce, 16, "nonce");
+    n = build_frame(frame, sizeof(frame), 1, CMD_SESS_KEY_START, key, client_nonce, 16);
+    if (n < 0) { lg("ERROR: build paso 1 (%d)", n); goto done; }
+    lg_hex("TX paso1 (cmd 0x03)", frame, (size_t)n);
+    if (send_all(sock, frame, (size_t)n) != 0) { lg("ERROR: send paso 1"); goto done; }
+
+    /* ---- Paso 2: respuesta cmd 0x04 ---- */
+    n = -1;
+    for (i = 0; i < 4; i++) {
+        int pl;
+        n = recv_frame(sock, frame, sizeof(frame));
+        if (n < 0) {
+            lg("ERROR: sin respuesta valida al paso 1 (recv_frame=%d). La lampara no contesto: ¿version 3.5 real? ¿key correcta?", n);
+            goto done;
+        }
+        lg_hex("RX", frame, (size_t)n);
+        pl = open_frame(frame, (size_t)n, key, plain, sizeof(plain), &cmd, NULL);
+        if (pl < 0) {
+            lg("ERROR: trama RX no autentica con local_key (open_frame=%d) -> local_key incorrecta", pl);
+            goto done;
+        }
+        if (cmd != CMD_SESS_KEY_RESP) {
+            lg("trama cmd=0x%02x ignorada mientras espero 0x04", (unsigned)cmd);
+            continue;
+        }
+        /* La lampara antepone retcode de 4 bytes: retcode(4) + nonce(16) + hmac(32) = 52. */
+        {
+            const unsigned char *p = plain;
+            if (pl == 52) p += 4;
+            else if (pl != 48) { lg("ERROR: largo inesperado de paso 2: %d", pl); goto done; }
+            memcpy(server_nonce, p, 16);
+            sha256_hmac(key, 16, client_nonce, 16, hm, 0);
+            if (memcmp(hm, p + 16, 32) != 0) {
+                lg("ERROR: HMAC del dispositivo no coincide -> local_key incorrecta");
+                goto done;
+            }
+        }
+        break;
+    }
+    if (i == 4) { lg("ERROR: no llego cmd 0x04"); goto done; }
+    lg("Paso 2 OK: HMAC del dispositivo verificado (la local_key es correcta)");
+
+    /* ---- Paso 3: cmd 0x05 con HMAC(server_nonce), TODAVIA con local_key ---- */
+    sha256_hmac(key, 16, server_nonce, 16, srv_hmac, 0);
+    n = build_frame(frame, sizeof(frame), 2, CMD_SESS_KEY_FINISH, key, srv_hmac, 32);
+    if (n < 0) { lg("ERROR: build paso 3 (%d)", n); goto done; }
+    lg_hex("TX paso3 (cmd 0x05)", frame, (size_t)n);
+    if (send_all(sock, frame, (size_t)n) != 0) { lg("ERROR: send paso 3"); goto done; }
+
+    /* ---- Clave de sesion: GCM(local_key, iv=client_nonce[0:12]) de (cn ^ sn), solo ciphertext ---- */
+    for (i = 0; i < 16; i++) tmp[i] = client_nonce[i] ^ server_nonce[i];
+    if (gcm_seal(key, client_nonce, NULL, 0, tmp, 16, sess_key, hm) != 0) {
+        lg("ERROR: derivando clave de sesion");
+        goto done;
+    }
+    lg("Clave de sesion derivada");
+
+    /* ---- Paso 4: cmd 0x0D con el DP, cifrado con la clave de sesion ---- */
+    {
+        char json[256];
+        unsigned char body[15 + 256];
+        int jlen;
+        unsigned long t = (unsigned long)time(NULL);
+        if (t < 1600000000UL) t = 1700000000UL; /* RTC sin fecha: la lampara no lo valida */
+        jlen = snprintf(json, sizeof(json),
+                        "{\"protocol\":5,\"t\":%lu,\"data\":{\"dps\":{%s}}}", t, dps_body);
+        if (jlen < 0 || jlen >= (int)sizeof(json)) { lg("ERROR: JSON demasiado largo"); goto done; }
+        memset(body, 0, 15);
+        memcpy(body, "3.5", 3);
+        memcpy(body + 15, json, (size_t)jlen);
+        lg("JSON: %s", json);
+        n = build_frame(frame, sizeof(frame), 3, CMD_CONTROL_NEW, sess_key, body, 15 + (size_t)jlen);
+        if (n < 0) { lg("ERROR: build comando (%d)", n); goto done; }
+        lg_hex("TX comando (cmd 0x0D)", frame, (size_t)n);
+        if (send_all(sock, frame, (size_t)n) != 0) { lg("ERROR: send comando"); goto done; }
+        result = 1;
+        lg("Comando enviado");
+    }
+
+    /* ---- Respuesta (solo para el log): puede llegar ack y/o push de estado (cmd 0x08) ---- */
+    for (i = 0; i < 3; i++) {
+        int pl;
+        n = recv_frame(sock, frame, sizeof(frame));
+        if (n < 0) { lg("sin mas respuestas (recv_frame=%d)", n); break; }
+        lg_hex("RX", frame, (size_t)n);
+        pl = open_frame(frame, (size_t)n, sess_key, plain, sizeof(plain) - 1, &cmd, NULL);
+        if (pl < 0) { lg("RX no autentica con clave de sesion (%d)", pl); continue; }
+        plain[pl] = 0;
+        lg_hex("RX descifrado", plain, (size_t)pl);
+        lg("RX cmd=0x%02x texto: %s", (unsigned)cmd, (const char *)(pl > 4 ? plain + 4 : plain));
+        got_resp = 1;
+        break;
+    }
+    if (got_resp) result = 2;
+
+done:
+    close(sock);
+    netDeinitialize();
+    return result;
+}
+
+/* ------------------------------------------------------------------ */
+/* Modos (JSON de "dps" exactamente como en index.py)                  */
+/* ------------------------------------------------------------------ */
+typedef struct {
+    const char *name;
+    const char *dps;
+    int new_state; /* estado a guardar tras enviar; -1 = no cambia */
+} modo_t;
+
+static const modo_t MODOS[] = {
+    {"rojo",     "\"20\":true,\"21\":\"colour\",\"24\":\"000003e803e8\"", 1},
+    {"verde",    "\"20\":true,\"21\":\"colour\",\"24\":\"007803e803e8\"", 1},
+    {"celeste",  "\"20\":true,\"21\":\"colour\",\"24\":\"00b403e803e8\"", 1},
+    {"azul",     "\"20\":true,\"21\":\"colour\",\"24\":\"00f003e803e8\"", 1},
+    {"violeta",  "\"20\":true,\"21\":\"colour\",\"24\":\"011d03e803e8\"", 1},
+    {"blanco",   "\"20\":true,\"21\":\"white\",\"22\":1000,\"23\":500", 1},
+    {"brillo20", "\"22\":200", -1},
+    {"prender",  "\"20\":true", 1},
+    {"apagar",   "\"20\":false", 0},
+};
+#define N_MODOS (sizeof(MODOS) / sizeof(MODOS[0]))
+
+/* "/play.ps3/.../EBOOT.BIN?Rojo" -> "rojo" (minusculas, solo letras/digitos tras el ultimo '?') */
+static void normalizar(char *dst, size_t cap, const char *src) {
+    const char *q = strrchr(src, '?');
+    size_t n = 0;
+    if (q) src = q + 1;
+    for (; *src && n + 1 < cap; src++) {
+        char c = *src;
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) dst[n++] = c;
+    }
+    dst[n] = 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Estado + XML del XMB                                                */
+/* ------------------------------------------------------------------ */
+static int leer_estado(void) {
     int estado = 0;
     FILE *f = fopen(STATE_FILE, "r");
     if (f) {
-        fscanf(f, "%d", &estado);
+        if (fscanf(f, "%d", &estado) != 1) estado = 0;
         fclose(f);
     }
-    int nuevo_estado = (estado == 0) ? 1 : 0;
-    f = fopen(STATE_FILE, "w");
-    if (f) {
-        fprintf(f, "%d", nuevo_estado);
-        fclose(f);
-    }
-    return nuevo_estado;
+    return estado ? 1 : 0;
 }
 
-void actualizar_xml_xmb(int encendida) {
-    FILE *f = fopen(XML_FILE, "w");
-    if (!f) return;
+static void guardar_estado(int estado) {
+    FILE *f = fopen(STATE_FILE, "w");
+    if (!f) { lg("ERROR: no pude escribir %s", STATE_FILE); return; }
+    fprintf(f, "%d", estado);
+    fclose(f);
+}
 
-    const char *titulo = encendida ? "Apagar Lampara" : "Prender Lampara";
-    const char *info   = encendida ? "Estado: Encendida (Pulsa X para apagar)" : "Estado: Apagada (Pulsa X para prender)";
-    const char *icono  = encendida ? "/dev_hdd0/game/LAMP00001/USRDIR/lamp_on.png"
-                                   : "/dev_hdd0/game/LAMP00001/USRDIR/lamp_off.png";
+#define EBOOT_URL "/play.ps3/dev_hdd0/game/LAMP00001/USRDIR/EBOOT.BIN"
+#define ICON_ON   "/dev_hdd0/game/LAMP00001/USRDIR/lamp_on.png"
+#define ICON_OFF  "/dev_hdd0/game/LAMP00001/USRDIR/lamp_off.png"
 
+static void xml_item(FILE *f, const char *key, const char *icon, const char *titulo,
+                     const char *info, const char *arg) {
     fprintf(f,
-        "<XMBML version=\"1.0\">\n"
-        "  <View id=\"seg_lampara\">\n"
-        "    <Attributes>\n"
-        "      <Table key=\"toggle_lamp\">\n"
+        "      <Table key=\"%s\">\n"
         "        <Pair key=\"icon\"><String>%s</String></Pair>\n"
         "        <Pair key=\"title\"><String>%s</String></Pair>\n"
         "        <Pair key=\"info\"><String>%s</String></Pair>\n"
         "        <Pair key=\"module_name\"><String>webftp_server</String></Pair>\n"
-        "        <Pair key=\"module_action\"><String>/play.ps3/dev_hdd0/game/LAMP00001/USRDIR/EBOOT.BIN</String></Pair>\n"
+        "        <Pair key=\"module_action\"><String>" EBOOT_URL "?%s</String></Pair>\n"
+        "      </Table>\n", key, icon, titulo, info, arg);
+}
+
+static void xml_query(FILE *f, const char *key) {
+    fprintf(f, "      <Query class=\"type:x-xmb/folder-pixmap\" key=\"%s\" attr=\"%s\"/>\n", key, key);
+}
+
+/* seg_lampara = carpeta "Control de Lampara"; seg_items = su contenido.
+ * Solo el primer item (Prender/Apagar) depende del estado; el resto es fijo. */
+static void actualizar_xml_xmb(int encendida) {
+    static const char *K[][4] = { /* key, titulo, info, arg */
+        {"lamp_gaming",  "Modo Gaming (Violeta)", "Color violeta al 100%",    "violeta"},
+        {"lamp_rojo",    "Rojo",                  "Color rojo",               "rojo"},
+        {"lamp_azul",    "Azul",                  "Color azul",               "azul"},
+        {"lamp_celeste", "Celeste",               "Color celeste",            "celeste"},
+        {"lamp_verde",   "Verde",                 "Color verde",              "verde"},
+        {"lamp_blanco",  "Blanco Normal",         "Blanco neutro al 100%",    "blanco"},
+        {"lamp_b20",     "Brillo 20%",            "Baja el brillo al 20%",    "brillo20"},
+    };
+    size_t i;
+    FILE *f = fopen(XML_FILE, "w");
+    if (!f) { lg("ERROR: no pude escribir %s", XML_FILE); return; }
+
+    fprintf(f, "<XMBML version=\"1.0\">\n");
+
+    fprintf(f,
+        "  <View id=\"seg_lampara\">\n"
+        "    <Attributes>\n"
+        "      <Table key=\"lamp_folder\">\n"
+        "        <Pair key=\"icon\"><String>%s</String></Pair>\n"
+        "        <Pair key=\"title\"><String>Control de Lampara</String></Pair>\n"
+        "        <Pair key=\"info\"><String>%s</String></Pair>\n"
+        "        <Pair key=\"str_noitem\"><String>msg_error_no_content</String></Pair>\n"
         "      </Table>\n"
         "    </Attributes>\n"
         "    <Items>\n"
-        "      <Query class=\"type:x-xmb/folder-pixmap\" key=\"toggle_lamp\" attr=\"toggle_lamp\"/>\n"
+        "      <Query class=\"type:x-xmb/folder-pixmap\" key=\"lamp_folder\" attr=\"lamp_folder\" src=\"#seg_items\"/>\n"
         "    </Items>\n"
-        "  </View>\n"
-        "</XMBML>\n",
-        icono, titulo, info);
+        "  </View>\n",
+        encendida ? ICON_ON : ICON_OFF,
+        encendida ? "Estado: Encendida" : "Estado: Apagada");
+
+    fprintf(f, "  <View id=\"seg_items\">\n    <Attributes>\n");
+    xml_item(f, "lamp_toggle", encendida ? ICON_ON : ICON_OFF,
+             encendida ? "Apagar Lampara" : "Prender Lampara",
+             encendida ? "Estado: Encendida (Pulsa X para apagar)" : "Estado: Apagada (Pulsa X para prender)",
+             "toggle");
+    for (i = 0; i < sizeof(K) / sizeof(K[0]); i++)
+        xml_item(f, K[i][0], ICON_ON, K[i][1], K[i][2], K[i][3]);
+    fprintf(f, "    </Attributes>\n    <Items>\n");
+    xml_query(f, "lamp_toggle");
+    for (i = 0; i < sizeof(K) / sizeof(K[0]); i++) xml_query(f, K[i][0]);
+    fprintf(f, "    </Items>\n  </View>\n</XMBML>\n");
+
     fclose(f);
+    lg("XML actualizado: \"%s\"", encendida ? "Apagar Lampara" : "Prender Lampara");
 }
 
-void enviar_comando_tuya_v35(int encender) {
-    netInitialize();
-
-    int sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (sock < 0) {
-        netDeinitialize();
-        return;
-    }
-
-    struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-    struct sockaddr_in addr;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(6668);
-    inet_pton(AF_INET, LAMP_IP, &addr.sin_addr);
-
-    if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
-        unsigned char client_nonce[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
-        unsigned char iv[12] = {0,1,2,3,4,5,6,7,8,9,10,11};
-        unsigned char ciphertext[16], tag[16];
-
-        gcm_context gcm;
-        gcm_init(&gcm, POLARSSL_CIPHER_ID_AES, (const unsigned char *)LAMP_KEY, 128);
-
-        unsigned char hdr[18] = {
-            0x00, 0x00, 0x66, 0x99, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x01,
-            0x00, 0x00, 0x00, 0x03,
-            0x00, 0x00, 0x00, 0x2C
-        };
-
-        gcm_crypt_and_tag(&gcm, GCM_ENCRYPT, 16, iv, 12,
-                          hdr + 4, 14, client_nonce, ciphertext, 16, tag);
-
-        unsigned char pkt1[66];
-        memcpy(pkt1, hdr, 18);
-        memcpy(pkt1 + 18, iv, 12);
-        memcpy(pkt1 + 30, ciphertext, 16);
-        memcpy(pkt1 + 46, tag, 16);
-        pkt1[62] = 0x00; pkt1[63] = 0x00; pkt1[64] = 0x99; pkt1[65] = 0x66;
-
-        send(sock, pkt1, sizeof(pkt1), 0);
-
-        unsigned char resp[128];
-        int rlen = recv(sock, resp, sizeof(resp), 0);
-
-        if (rlen >= 66) {
-            unsigned char server_nonce[16];
-            gcm_auth_decrypt(&gcm, 16, resp + 18, 12, resp + 4, 14,
-                             resp + 46, 16, resp + 30, server_nonce);
-
-            unsigned char xored[16], hmac_out[32], session_key[16];
-            for (int i = 0; i < 16; i++) xored[i] = client_nonce[i] ^ server_nonce[i];
-            sha256_hmac((const unsigned char *)LAMP_KEY, 16, xored, 16, hmac_out, 0);
-            memcpy(session_key, hmac_out, 16);
-
-            unsigned char srv_hmac[32];
-            sha256_hmac((const unsigned char *)LAMP_KEY, 16, server_nonce, 16, srv_hmac, 0);
-
-            gcm_free(&gcm);
-            gcm_init(&gcm, POLARSSL_CIPHER_ID_AES, session_key, 128);
-
-            unsigned char hdr2[18] = {
-                0x00, 0x00, 0x66, 0x99, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x02,
-                0x00, 0x00, 0x00, 0x05,
-                0x00, 0x00, 0x00, 0x3C
-            };
-            unsigned char enc_hmac[32], tag2[16], pkt2[82];
-            gcm_crypt_and_tag(&gcm, GCM_ENCRYPT, 32, iv, 12,
-                              hdr2 + 4, 14, srv_hmac, enc_hmac, 16, tag2);
-            memcpy(pkt2, hdr2, 18);
-            memcpy(pkt2 + 18, iv, 12);
-            memcpy(pkt2 + 30, enc_hmac, 32);
-            memcpy(pkt2 + 62, tag2, 16);
-            pkt2[78] = 0x00; pkt2[79] = 0x00; pkt2[80] = 0x99; pkt2[81] = 0x66;
-            send(sock, pkt2, sizeof(pkt2), 0);
-            usleep(50000);
-
-            char json_payload[128];
-            snprintf(json_payload, sizeof(json_payload),
-                     "{\"protocol\":5,\"t\":1700000000,\"data\":{\"dps\":{\"20\":%s}}}",
-                     encender ? "true" : "false");
-
-            int jlen = strlen(json_payload);
-            int total_plain = 15 + jlen;
-            unsigned char *plain = calloc(1, total_plain);
-            memcpy(plain, "3.5", 3);
-            memcpy(plain + 15, json_payload, jlen);
-
-            int payload_len = 12 + total_plain + 16;
-            unsigned char hdr3[18] = {
-                0x00, 0x00, 0x66, 0x99, 0x00, 0x00,
-                0x00, 0x00, 0x00, 0x03,
-                0x00, 0x00, 0x00, 0x0D,
-                (payload_len >> 24) & 0xFF, (payload_len >> 16) & 0xFF,
-                (payload_len >> 8) & 0xFF, payload_len & 0xFF
-            };
-
-            unsigned char *enc_cmd = malloc(total_plain);
-            unsigned char tag3[16];
-            gcm_crypt_and_tag(&gcm, GCM_ENCRYPT, total_plain, iv, 12,
-                              hdr3 + 4, 14, plain, enc_cmd, 16, tag3);
-
-            int pkt3_len = 18 + 12 + total_plain + 16 + 4;
-            unsigned char *pkt3 = malloc(pkt3_len);
-            memcpy(pkt3, hdr3, 18);
-            memcpy(pkt3 + 18, iv, 12);
-            memcpy(pkt3 + 30, enc_cmd, total_plain);
-            memcpy(pkt3 + 30 + total_plain, tag3, 16);
-            pkt3[pkt3_len - 4] = 0x00; pkt3[pkt3_len - 3] = 0x00;
-            pkt3[pkt3_len - 2] = 0x99; pkt3[pkt3_len - 1] = 0x66;
-
-            send(sock, pkt3, pkt3_len, 0);
-            usleep(80000);
-
-            free(plain);
-            free(enc_cmd);
-            free(pkt3);
+/* argv[1] (webMAN: ...EBOOT.BIN?rojo) -> si no hay, lampara_cmd.txt (se borra) -> "toggle" */
+static void obtener_comando(int argc, char *argv[], char *cmd, size_t cap) {
+    int i;
+    cmd[0] = 0;
+    lg("argc=%d", argc);
+    for (i = 0; i < argc && i < 6; i++) lg("argv[%d]=\"%s\"", i, argv[i] ? argv[i] : "(null)");
+    if (argc > 1 && argv[1]) normalizar(cmd, cap, argv[1]);
+    if (!cmd[0]) {
+        FILE *f = fopen(CMD_FILE, "r");
+        if (f) {
+            char raw[64] = {0};
+            if (fgets(raw, sizeof(raw), f)) normalizar(cmd, cap, raw);
+            fclose(f);
+            remove(CMD_FILE);
+            if (cmd[0]) lg("comando tomado de %s", CMD_FILE);
         }
-        gcm_free(&gcm);
     }
-
-    close(sock);
-    netDeinitialize();
+    if (!cmd[0]) strcpy(cmd, "toggle");
 }
 
 int main(int argc, char *argv[]) {
-    int nuevo_estado = obtener_y_alternar_estado();
-    enviar_comando_tuya_v35(nuevo_estado);
-    actualizar_xml_xmb(nuevo_estado);
+    char cmd[32], dps[96];
+    int actual, nuevo = -1, r, final_estado;
+    size_t i;
+    const modo_t *m = NULL;
+
+    g_t0 = timebase();
+    g_log = fopen(LOG_FILE, "w"); /* se sobrescribe en cada ejecucion */
+    lg("=== LamparaPS3 inicio ===");
+
+    actual = leer_estado();
+    final_estado = actual;
+    obtener_comando(argc, argv, cmd, sizeof(cmd));
+    lg("Comando: \"%s\" | estado guardado: %d", cmd, actual);
+
+    if (strcmp(cmd, "toggle") == 0) {
+        nuevo = actual ? 0 : 1;
+        snprintf(dps, sizeof(dps), "\"20\":%s", nuevo ? "true" : "false");
+    } else {
+        for (i = 0; i < N_MODOS; i++)
+            if (strcmp(cmd, MODOS[i].name) == 0) m = &MODOS[i];
+        if (m) {
+            snprintf(dps, sizeof(dps), "%s", m->dps);
+            nuevo = m->new_state;
+        } else {
+            lg("ERROR: comando desconocido \"%s\" - no se envia nada", cmd);
+            dps[0] = 0;
+        }
+    }
+
+    if (dps[0]) {
+        r = tuya_send_dps(dps);
+        if (r >= 1) {
+            if (nuevo >= 0) { guardar_estado(nuevo); final_estado = nuevo; }
+            lg("RESULTADO: comando enviado%s. Estado = %d", r == 2 ? " y confirmado por la lampara" : " (sin confirmacion)", final_estado);
+        } else {
+            lg("RESULTADO: FALLO. Estado sin cambios (%d) para no desincronizar el XMB", actual);
+        }
+    }
+
+    actualizar_xml_xmb(final_estado);
+    lg("=== fin ===");
+    if (g_log) fclose(g_log);
 
     sysProcessExit(0);
     return 0;
