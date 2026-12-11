@@ -30,6 +30,12 @@
 #include <polarssl/sha256.h>
 #include "config.h"
 
+#ifndef RCV_SEC
+#define RCV_SEC 2
+#endif
+#ifndef RCV_USEC
+#define RCV_USEC 0
+#endif
 #ifndef LAMP_PORT
 #define LAMP_PORT 6668
 #endif
@@ -211,12 +217,20 @@ static int send_all(int s, const unsigned char *b, size_t n) {
     return 0;
 }
 
+/* Plazo maximo de espera por lectura (ms). Se controla por reloj propio porque en la PS3 el
+ * formato de SO_RCVTIMEO puede interpretarse distinto: si recv() devuelve -1 enseguida,
+ * se reintenta hasta vencer el plazo en vez de abandonar. */
+static unsigned g_recv_ms = 2000;
+
 static int recv_all(int s, unsigned char *b, size_t n) {
     size_t got = 0;
+    uint64_t deadline = timebase() + (uint64_t)g_recv_ms * TB_PER_MS;
     while (got < n) {
         int r = recv(s, b + got, n - got, 0);
-        if (r <= 0) return -1; /* timeout o cierre */
-        got += (size_t)r;
+        if (r > 0) { got += (size_t)r; continue; }
+        if (r == 0) return -1;               /* la lampara cerro la conexion */
+        if (timebase() > deadline) return -1; /* plazo vencido */
+        usleep(5000);
     }
     return 0;
 }
@@ -280,15 +294,25 @@ static int tuya_run(const char *dps_fixed, int saved, int use_query, int *real_o
         return 0;
     }
 
-    tv.tv_sec = 2;
-    tv.tv_usec = 0;
+    g_recv_ms = 2000;
+    tv.tv_sec = RCV_SEC;
+    tv.tv_usec = RCV_USEC;
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_port = htons(LAMP_PORT);
-    inet_pton(AF_INET, LAMP_IP, &addr.sin_addr);
+    {
+        /* IP "a.b.c.d" parseada a mano (no dependemos de inet_pton en la PS3) */
+        unsigned a, b, c, d;
+        if (sscanf(LAMP_IP, "%u.%u.%u.%u", &a, &b, &c, &d) != 4 || a > 255 || b > 255 || c > 255 || d > 255) {
+            lg("ERROR: LAMP_IP invalida: \"%s\"", LAMP_IP);
+            goto done;
+        }
+        addr.sin_addr.s_addr = htonl((a << 24) | (b << 16) | (c << 8) | d);
+        lg("Destino: %u.%u.%u.%u:%d", a, b, c, d, LAMP_PORT);
+    }
 
     if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         lg("ERROR: connect() fallo - lampara apagada/IP incorrecta/otra app conectada (la bombilla acepta pocas conexiones TCP)");
@@ -428,8 +452,7 @@ static int tuya_run(const char *dps_fixed, int saved, int use_query, int *real_o
         got_resp = 1;
         v = parse_dp20(frame_text(plain, pl));
         if (v >= 0) { confirm = v; break; }
-        tv.tv_sec = 0; tv.tv_usec = 300000;
-        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        g_recv_ms = 300; /* ya hubo respuesta: no esperar de mas por el push */
     }
     if (got_resp) result = 2;
     *confirm_out = confirm;
