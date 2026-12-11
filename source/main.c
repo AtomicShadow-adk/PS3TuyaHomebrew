@@ -55,6 +55,7 @@ typedef char lamp_key_must_be_16_chars[(sizeof(LAMP_KEY) - 1 == 16) ? 1 : -1];
 #define CMD_SESS_KEY_RESP   0x04
 #define CMD_SESS_KEY_FINISH 0x05
 #define CMD_CONTROL_NEW     0x0D
+#define CMD_DP_QUERY_NEW    0x10
 
 /* ------------------------------------------------------------------ */
 /* Tiempo y log                                                        */
@@ -233,20 +234,41 @@ static int recv_frame(int s, unsigned char *buf, size_t cap) {
     return (int)total;
 }
 
+/* Texto JSON dentro de un plaintext recibido (la lampara antepone retcode de 4 bytes). */
+static const char *frame_text(const unsigned char *plain, int pl) {
+    if (pl > 4 && plain[0] != '{') return (const char *)plain + 4;
+    return (const char *)plain;
+}
+
+/* Lee el DP 20 (encendido) de un JSON de estado: 1 / 0 / -1 si no aparece. */
+static int parse_dp20(const char *t) {
+    const char *p = strstr(t, "\"20\":");
+    if (!p) return -1;
+    p += 5;
+    if (strncmp(p, "true", 4) == 0) return 1;
+    if (strncmp(p, "false", 5) == 0) return 0;
+    return -1;
+}
+
 /* ------------------------------------------------------------------ */
 /* Envia un set de DPs (JSON interno). Devuelve 0 = fallo, 1 = enviado, 2 = enviado y confirmado */
 /* ------------------------------------------------------------------ */
-static int tuya_send_dps(const char *dps_body) {
+static int tuya_run(const char *dps_fixed, int saved, int use_query, int *real_out,
+                    int *confirm_out, int *applied_out) {
     static const unsigned char *key = (const unsigned char *)LAMP_KEY;
     unsigned char client_nonce[16], server_nonce[16], sess_key[16];
     unsigned char frame[MAX_FRAME], plain[MAX_FRAME], tmp[16];
     unsigned char hm[32], srv_hmac[32];
     struct sockaddr_in addr;
     struct timeval tv;
-    int sock, n, i, result = 0, got_resp = 0;
+    int sock, n, i, result = 0, got_resp = 0, real = -1, confirm = -1, applied = -1;
+    uint32_t seq = 3;
+    char dpsbuf[96];
+    const char *dps_body = dps_fixed;
     uint32_t cmd = 0;
 
-    lg("DPS: {%s} | IP %s:%d", dps_body, LAMP_IP, LAMP_PORT);
+    lg("Peticion: %s | IP %s:%d | consulta de estado: %s", dps_fixed ? dps_fixed : "toggle", LAMP_IP, LAMP_PORT, use_query ? "si" : "no");
+    *real_out = -1; *confirm_out = -1; *applied_out = -1;
 
     n = netInitialize();
     lg("netInitialize() = %d", n);
@@ -332,6 +354,45 @@ static int tuya_send_dps(const char *dps_body) {
     }
     lg("Clave de sesion derivada");
 
+    /* ---- Consulta del estado REAL (cmd 0x10, payload "{}", sin cabecera 3.5) ---- */
+    if (use_query) {
+        n = build_frame(frame, sizeof(frame), seq++, CMD_DP_QUERY_NEW, sess_key,
+                        (const unsigned char *)"{}", 2);
+        if (n < 0 || send_all(sock, frame, (size_t)n) != 0) {
+            lg("aviso: no pude enviar la consulta de estado");
+            goto done;
+        } else {
+            int q_ok = 0;
+            lg_hex("TX consulta (cmd 0x10)", frame, (size_t)n);
+            for (i = 0; i < 4; i++) {
+                int pl, v;
+                n = recv_frame(sock, frame, sizeof(frame));
+                if (n < 0) { lg("sin respuesta de estado (recv_frame=%d)", n); break; }
+                pl = open_frame(frame, (size_t)n, sess_key, plain, sizeof(plain) - 1, &cmd, NULL);
+                if (pl < 0) { lg("RX no autentica con clave de sesion (%d)", pl); continue; }
+                plain[pl] = 0;
+                lg("RX cmd=0x%02x texto: %s", (unsigned)cmd, frame_text(plain, pl));
+                v = parse_dp20(frame_text(plain, pl));
+                if (v >= 0) real = v;
+                if (cmd == CMD_DP_QUERY_NEW) { q_ok = 1; break; }
+            }
+            if (!q_ok) {
+                /* Sin respuesta: la conexion probablemente murio. Se aborta para reintentar sin consulta. */
+                lg("la lampara no respondio a la consulta de estado -> se reintenta sin consulta");
+                goto done;
+            }
+        }
+    }
+    *real_out = real;
+    if (!dps_fixed) {
+        int base = (real >= 0) ? real : saved;
+        applied = base ? 0 : 1;
+        snprintf(dpsbuf, sizeof(dpsbuf), "\"20\":%s", applied ? "true" : "false");
+        dps_body = dpsbuf;
+        lg("Estado lampara: %s | guardado: %d | -> %s", real >= 0 ? (real ? "ENCENDIDA (real)" : "APAGADA (real)") : "desconocido", saved, applied ? "ENCENDER" : "APAGAR");
+    }
+    *applied_out = applied;
+
     /* ---- Paso 4: cmd 0x0D con el DP, cifrado con la clave de sesion ---- */
     {
         char json[256];
@@ -346,7 +407,7 @@ static int tuya_send_dps(const char *dps_body) {
         memcpy(body, "3.5", 3);
         memcpy(body + 15, json, (size_t)jlen);
         lg("JSON: %s", json);
-        n = build_frame(frame, sizeof(frame), 3, CMD_CONTROL_NEW, sess_key, body, 15 + (size_t)jlen);
+        n = build_frame(frame, sizeof(frame), seq++, CMD_CONTROL_NEW, sess_key, body, 15 + (size_t)jlen);
         if (n < 0) { lg("ERROR: build comando (%d)", n); goto done; }
         lg_hex("TX comando (cmd 0x0D)", frame, (size_t)n);
         if (send_all(sock, frame, (size_t)n) != 0) { lg("ERROR: send comando"); goto done; }
@@ -354,21 +415,24 @@ static int tuya_send_dps(const char *dps_body) {
         lg("Comando enviado");
     }
 
-    /* ---- Respuesta (solo para el log): puede llegar ack y/o push de estado (cmd 0x08) ---- */
+    /* ---- Respuesta: ack (0x0D) y/o push de estado (0x08). Tras la primera, espera poco. ---- */
     for (i = 0; i < 3; i++) {
-        int pl;
+        int pl, v;
         n = recv_frame(sock, frame, sizeof(frame));
         if (n < 0) { lg("sin mas respuestas (recv_frame=%d)", n); break; }
         lg_hex("RX", frame, (size_t)n);
         pl = open_frame(frame, (size_t)n, sess_key, plain, sizeof(plain) - 1, &cmd, NULL);
         if (pl < 0) { lg("RX no autentica con clave de sesion (%d)", pl); continue; }
         plain[pl] = 0;
-        lg_hex("RX descifrado", plain, (size_t)pl);
-        lg("RX cmd=0x%02x texto: %s", (unsigned)cmd, (const char *)(pl > 4 ? plain + 4 : plain));
+        lg("RX cmd=0x%02x texto: %s", (unsigned)cmd, frame_text(plain, pl));
         got_resp = 1;
-        break;
+        v = parse_dp20(frame_text(plain, pl));
+        if (v >= 0) { confirm = v; break; }
+        tv.tv_sec = 0; tv.tv_usec = 300000;
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     }
     if (got_resp) result = 2;
+    *confirm_out = confirm;
 
 done:
     close(sock);
@@ -523,14 +587,20 @@ static void obtener_comando(int argc, char *argv[], char *cmd, size_t cap) {
 }
 
 int main(int argc, char *argv[]) {
-    char cmd[32], dps[96];
-    int actual, nuevo = -1, r, final_estado;
+    char cmd[32];
+    int actual, nuevo = -1, r = 0, att, final_estado, real = -1, confirm = -1, applied = -1;
+    int es_toggle = 0;
     size_t i;
     const modo_t *m = NULL;
+    const char *dps = NULL;
 
     g_t0 = timebase();
-    g_log = fopen(LOG_FILE, "w"); /* se sobrescribe en cada ejecucion */
-    lg("=== LamparaPS3 inicio ===");
+    g_log = fopen(LOG_FILE, "a"); /* historial; se reinicia al pasar de 32 KB */
+    if (g_log) {
+        fseek(g_log, 0, SEEK_END);
+        if (ftell(g_log) > 32768L) { fclose(g_log); g_log = fopen(LOG_FILE, "w"); }
+    }
+    lg("=== LamparaPS3 build %s %s ===", __DATE__, __TIME__);
 
     actual = leer_estado();
     final_estado = actual;
@@ -538,27 +608,33 @@ int main(int argc, char *argv[]) {
     lg("Comando: \"%s\" | estado guardado: %d", cmd, actual);
 
     if (strcmp(cmd, "toggle") == 0) {
-        nuevo = actual ? 0 : 1;
-        snprintf(dps, sizeof(dps), "\"20\":%s", nuevo ? "true" : "false");
+        es_toggle = 1;
     } else {
         for (i = 0; i < N_MODOS; i++)
             if (strcmp(cmd, MODOS[i].name) == 0) m = &MODOS[i];
-        if (m) {
-            snprintf(dps, sizeof(dps), "%s", m->dps);
-            nuevo = m->new_state;
-        } else {
-            lg("ERROR: comando desconocido \"%s\" - no se envia nada", cmd);
-            dps[0] = 0;
-        }
+        if (m) { dps = m->dps; nuevo = m->new_state; }
+        else lg("ERROR: comando desconocido \"%s\" - no se envia nada", cmd);
     }
 
-    if (dps[0]) {
-        r = tuya_send_dps(dps);
+    if (es_toggle || dps) {
+        /* Intento 1 con consulta de estado real; si falla, intento 2 sin consulta
+         * (por si la lampara no soporta la consulta). */
+        for (att = 0; att < 2; att++) {
+            r = tuya_run(dps, actual, att == 0, &real, &confirm, &applied);
+            if (r >= 1) break;
+            lg("Intento %d fallo", att + 1);
+            usleep(300000);
+        }
+        if (es_toggle) nuevo = applied;
         if (r >= 1) {
-            if (nuevo >= 0) { guardar_estado(nuevo); final_estado = nuevo; }
-            lg("RESULTADO: comando enviado%s. Estado = %d", r == 2 ? " y confirmado por la lampara" : " (sin confirmacion)", final_estado);
+            if (confirm >= 0) final_estado = confirm;      /* lo que informo la lampara */
+            else if (nuevo >= 0) final_estado = nuevo;      /* lo que ordenamos */
+            else if (real >= 0) final_estado = real;
+            guardar_estado(final_estado);
+            lg("RESULTADO: comando enviado%s. Estado final = %d", r == 2 ? " y confirmado por la lampara" : " (sin confirmacion)", final_estado);
         } else {
-            lg("RESULTADO: FALLO. Estado sin cambios (%d) para no desincronizar el XMB", actual);
+            if (real >= 0) { final_estado = real; guardar_estado(real); }
+            lg("RESULTADO: FALLO. Estado = %d", final_estado);
         }
     }
 
