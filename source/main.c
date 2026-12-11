@@ -46,6 +46,12 @@
 #define STATE_FILE DIR_XMLHOST "lampara_estado.txt"
 #define XML_FILE   DIR_XMLHOST "lampara.xml"
 #define LOG_FILE   DIR_XMLHOST "lampara_log.txt"
+#ifndef LOG_FILE2
+#define LOG_FILE2  "/dev_hdd0/tmp/lampara_log.txt"
+#endif
+#ifndef LOG_FILE3
+#define LOG_FILE3  "/dev_usb000/lampara_log.txt"
+#endif
 #define CMD_FILE   DIR_XMLHOST "lampara_cmd.txt" /* alternativa si webMAN no pasa argv */
 
 /* La clave debe medir exactamente 16 bytes (AES-128). Falla al compilar si no. */
@@ -82,29 +88,48 @@ static uint64_t timebase(void) {
 }
 #endif
 
-static FILE *g_log = NULL;
+/* El log se escribe en 3 sitios a la vez (el primero que puedas leer te sirve):
+ *   /dev_hdd0/xmlhost/lampara_log.txt, /dev_hdd0/tmp/lampara_log.txt, /dev_usb000/lampara_log.txt */
+static FILE *g_logs[3] = {NULL, NULL, NULL};
 static uint64_t g_t0 = 0;
 
+static FILE *open_log(const char *path) {
+    FILE *f = fopen(path, "a"); /* historial; se reinicia al pasar de 32 KB */
+    if (f) {
+        fseek(f, 0, SEEK_END);
+        if (ftell(f) > 32768L) { fclose(f); f = fopen(path, "w"); }
+    }
+    return f;
+}
+
 static void lg(const char *fmt, ...) {
-    va_list ap;
-    if (!g_log) return;
-    fprintf(g_log, "[%5lu ms] ", (unsigned long)((timebase() - g_t0) / TB_PER_MS));
-    va_start(ap, fmt);
-    vfprintf(g_log, fmt, ap);
-    va_end(ap);
-    fputc('\n', g_log);
-    fflush(g_log);
+    int k;
+    for (k = 0; k < 3; k++) {
+        va_list ap;
+        FILE *f = g_logs[k];
+        if (!f) continue;
+        fprintf(f, "[%5lu ms] ", (unsigned long)((timebase() - g_t0) / TB_PER_MS));
+        va_start(ap, fmt);
+        vfprintf(f, fmt, ap);
+        va_end(ap);
+        fputc('\n', f);
+        fflush(f);
+    }
 }
 
 static void lg_hex(const char *label, const unsigned char *p, size_t n) {
+    int k;
     size_t i, lim = n > 128 ? 128 : n;
-    if (!g_log) return;
-    fprintf(g_log, "[%5lu ms] %s (%lu bytes):", (unsigned long)((timebase() - g_t0) / TB_PER_MS),
-            label, (unsigned long)n);
-    for (i = 0; i < lim; i++) fprintf(g_log, " %02x", p[i]);
-    if (lim < n) fprintf(g_log, " ...");
-    fputc('\n', g_log);
-    fflush(g_log);
+    for (k = 0; k < 3; k++) {
+        FILE *f = g_logs[k];
+        if (!f) continue;
+        fprintf(f, "[%5lu ms] %s (%lu bytes):", (unsigned long)((timebase() - g_t0) / TB_PER_MS),
+                label, (unsigned long)n);
+        for (i = 0; i < lim; i++) fprintf(f, " %02x", p[i]);
+        if (lim < n) fprintf(f, " ...");
+        fputc('\n', f);
+        fflush(f);
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -618,12 +643,11 @@ int main(int argc, char *argv[]) {
     const char *dps = NULL;
 
     g_t0 = timebase();
-    g_log = fopen(LOG_FILE, "a"); /* historial; se reinicia al pasar de 32 KB */
-    if (g_log) {
-        fseek(g_log, 0, SEEK_END);
-        if (ftell(g_log) > 32768L) { fclose(g_log); g_log = fopen(LOG_FILE, "w"); }
-    }
+    g_logs[0] = open_log(LOG_FILE);
+    g_logs[1] = open_log(LOG_FILE2);
+    g_logs[2] = open_log(LOG_FILE3);
     lg("=== LamparaPS3 build %s %s ===", __DATE__, __TIME__);
+    lg("logs abiertos: xmlhost=%d tmp=%d usb=%d", g_logs[0] != NULL, g_logs[1] != NULL, g_logs[2] != NULL);
 
     actual = leer_estado();
     final_estado = actual;
@@ -663,7 +687,7 @@ int main(int argc, char *argv[]) {
 
     actualizar_xml_xmb(final_estado);
     lg("=== fin ===");
-    if (g_log) fclose(g_log);
+    { int k; for (k = 0; k < 3; k++) if (g_logs[k]) fclose(g_logs[k]); }
 
     sysProcessExit(0);
     return 0;
