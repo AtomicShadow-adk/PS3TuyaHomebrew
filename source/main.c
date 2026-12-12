@@ -18,24 +18,34 @@
 #include <string.h>
 #include <stdarg.h>
 #include <stdint.h>
+#include <errno.h>
 #include <time.h>
 #include <unistd.h>
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <sys/time.h>
-#include <sys/process.h>
+/* IMPORTANTE (PSL1GHT): <net/net.h> va primero. Trae sockets, poll, sockaddr_in y define
+ * struct timeval. NO incluir <sys/socket.h>: es la capa de syscalls y genera el warning de
+ * "struct timeval declared inside parameter list" si va antes. */
 #include <net/net.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <sys/process.h>
 #include <polarssl/gcm.h>
 #include <polarssl/sha256.h>
 #include "config.h"
+#ifndef SO_NBIO
+#include <fcntl.h> /* solo el host de pruebas (en la PS3 SO_NBIO existe) */
+#endif
 
-#ifndef RCV_SEC
-#define RCV_SEC 2
+#if defined(__powerpc__) || defined(__powerpc64__)
+#define LAMP_PS3 1
 #endif
-#ifndef RCV_USEC
-#define RCV_USEC 0
+
+#ifndef CONNECT_MS
+#define CONNECT_MS 3000 /* plazo para conectar a la lampara */
 #endif
+#ifndef RX_FIRST_MS
+#define RX_FIRST_MS 2500 /* plazo para cada respuesta de la lampara */
+#endif
+#define RX_PUSH_MS 300 /* espera extra por el push de estado tras la primera respuesta */
 #ifndef LAMP_PORT
 #define LAMP_PORT 6668
 #endif
@@ -232,29 +242,141 @@ static int open_frame(const unsigned char *f, size_t flen, const unsigned char *
     return (int)plen;
 }
 
+/* ------------------------------------------------------------------ */
+/* Red: plazos propios con reloj + poll(); no dependemos de SO_RCVTIMEO */
+/* ------------------------------------------------------------------ */
+typedef enum { ST_OK = 0, ST_NOSOCK, ST_CONN_TIMEOUT, ST_CONN_ERR, ST_PROTO } stage_t;
+
+static int g_poll_ok = 1;            /* se pone en 0 si poll() no funciona en esta consola */
+static unsigned g_rx_ms = RX_FIRST_MS;
+static int g_net_err = 0;            /* ultimo errno de red (0 = la lampara cerro la conexion) */
+
+static int errno_fatal_rx(int e) {
+    return e == ECONNRESET || e == ECONNABORTED || e == ENOTCONN || e == EPIPE || e == EBADF ||
+           e == ENOTSOCK;
+}
+static int errno_would_block(int e) {
+    return e == EAGAIN || e == EWOULDBLOCK || e == EINTR || e == ENOBUFS;
+}
+static int errno_in_progress(int e) {
+    return e == EINPROGRESS || e == EALREADY || e == EWOULDBLOCK || e == EAGAIN || e == EINTR;
+}
+/* errores que indican "uso incorrecto de la API", no un problema de red */
+static int errno_api_misuse(int e) {
+    return e == EINVAL || e == ENOSYS || e == ENOTSUP || e == EBADF || e == EFAULT ||
+           e == EAFNOSUPPORT || e == EPERM || e == EOPNOTSUPP;
+}
+
+static const char *net_err_txt(void) {
+    if (g_net_err == 0) return "la lampara cerro la conexion";
+    if (g_net_err == ETIMEDOUT) return "plazo vencido sin respuesta";
+    return "error de red";
+}
+
+static int set_nonblock(int s, int on) {
+#ifdef SO_NBIO
+    int v = on ? 1 : 0;
+    return setsockopt(s, SOL_SOCKET, SO_NBIO, &v, sizeof(v));
+#else
+    int fl = fcntl(s, F_GETFL, 0);
+    if (fl < 0) return -1;
+    return fcntl(s, F_SETFL, on ? (fl | O_NONBLOCK) : (fl & ~O_NONBLOCK));
+#endif
+}
+
+/* >0 = listo (revents), 0 = todavia no, -1 = poll() no funciona */
+static int wait_fd(int s, short ev) {
+    struct pollfd p;
+    int r;
+#ifdef LAMP_TEST_NO_POLL
+    (void)s; (void)ev;
+    return -1;
+#endif
+    p.fd = s;
+    p.events = ev;
+    p.revents = 0;
+    r = poll(&p, 1, 0); /* timeout 0: la espera la hacemos nosotros con usleep */
+    if (r < 0) return -1;
+    if (r == 0) return 0;
+    return p.revents ? p.revents : 1;
+}
+
+/* Conecta. nonblock=1: conexion no bloqueante con plazo CONNECT_MS (no se cuelga si la
+ * lampara no esta). nonblock=0: connect() bloqueante clasico. */
+static stage_t do_connect(int s, struct sockaddr_in *a, int nonblock, int *err) {
+    uint64_t deadline;
+    int r, e;
+    *err = 0;
+#ifdef LAMP_TEST_NB_BROKEN
+    if (nonblock) { *err = EINVAL; return ST_CONN_ERR; }
+#endif
+    if (nonblock && set_nonblock(s, 1) != 0) {
+        lg("aviso: SO_NBIO fallo (errno=%d): se conecta en modo bloqueante", errno);
+        nonblock = 0;
+    }
+    r = connect(s, (struct sockaddr *)a, sizeof(*a));
+    if (r == 0) return ST_OK;
+    e = errno;
+    if (e == EISCONN) return ST_OK;
+    if (!nonblock || !errno_in_progress(e)) { *err = e; return ST_CONN_ERR; }
+
+    deadline = timebase() + (uint64_t)CONNECT_MS * TB_PER_MS;
+    for (;;) {
+        int w = wait_fd(s, POLLOUT);
+        if (w > 0) {
+            int so = 0;
+            socklen_t sl = sizeof(so);
+            if (getsockopt(s, SOL_SOCKET, SO_ERROR, &so, &sl) != 0) so = 0;
+            if (so) { *err = so; return ST_CONN_ERR; }
+            if (w & POLLOUT) return ST_OK;
+            if (w & (POLLERR | POLLHUP | POLLNVAL)) { *err = ECONNREFUSED; return ST_CONN_ERR; }
+        } else if (w < 0) {
+            /* poll() no funciona: sondear repitiendo connect() (EISCONN = ya conectado) */
+            if (g_poll_ok) { g_poll_ok = 0; lg("aviso: poll() no funciona; se sondea con connect()"); }
+            r = connect(s, (struct sockaddr *)a, sizeof(*a));
+            e = errno;
+            if (r == 0 || e == EISCONN) return ST_OK;
+            if (!errno_in_progress(e)) { *err = e; return ST_CONN_ERR; }
+        }
+        if (timebase() > deadline) { *err = ETIMEDOUT; return ST_CONN_TIMEOUT; }
+        usleep(10000);
+    }
+}
+
 static int send_all(int s, const unsigned char *b, size_t n) {
     size_t sent = 0;
+    uint64_t deadline = timebase() + (uint64_t)2000 * TB_PER_MS;
     while (sent < n) {
         int r = send(s, b + sent, n - sent, 0);
-        if (r <= 0) return -1;
-        sent += (size_t)r;
+        if (r > 0) { sent += (size_t)r; continue; }
+        g_net_err = (r < 0) ? errno : 0;
+        if (r < 0 && errno_would_block(g_net_err) && timebase() < deadline) { usleep(5000); continue; }
+        return -1;
     }
     return 0;
 }
 
-/* Plazo maximo de espera por lectura (ms). Se controla por reloj propio porque en la PS3 el
- * formato de SO_RCVTIMEO puede interpretarse distinto: si recv() devuelve -1 enseguida,
- * se reintenta hasta vencer el plazo en vez de abandonar. */
-static unsigned g_recv_ms = 2000;
-
 static int recv_all(int s, unsigned char *b, size_t n) {
     size_t got = 0;
-    uint64_t deadline = timebase() + (uint64_t)g_recv_ms * TB_PER_MS;
+    uint64_t deadline = timebase() + (uint64_t)g_rx_ms * TB_PER_MS;
     while (got < n) {
-        int r = recv(s, b + got, n - got, 0);
+        int r, e;
+        if (g_poll_ok) {
+            int w = wait_fd(s, POLLIN);
+            if (w < 0) { g_poll_ok = 0; lg("aviso: poll() no funciona; se usa recv() directo"); continue; }
+            if (w == 0) {
+                if (timebase() > deadline) { g_net_err = ETIMEDOUT; return -1; }
+                usleep(5000);
+                continue;
+            }
+        }
+        r = recv(s, b + got, n - got, 0);
         if (r > 0) { got += (size_t)r; continue; }
-        if (r == 0) return -1;               /* la lampara cerro la conexion */
-        if (timebase() > deadline) return -1; /* plazo vencido */
+        if (r == 0) { g_net_err = 0; return -1; } /* la lampara cerro la conexion */
+        e = errno;
+        g_net_err = e;
+        if (errno_fatal_rx(e)) return -1;
+        if (timebase() > deadline) { g_net_err = ETIMEDOUT; return -1; }
         usleep(5000);
     }
     return 0;
@@ -290,75 +412,83 @@ static int parse_dp20(const char *t) {
 }
 
 /* ------------------------------------------------------------------ */
-/* Envia un set de DPs (JSON interno). Devuelve 0 = fallo, 1 = enviado, 2 = enviado y confirmado */
+/* Una conexion completa: handshake v3.5 + (consulta) + comando        */
+/* Devuelve 0 = fallo, 1 = enviado, 2 = enviado y confirmado           */
 /* ------------------------------------------------------------------ */
-static int tuya_run(const char *dps_fixed, int saved, int use_query, int *real_out,
-                    int *confirm_out, int *applied_out) {
+typedef struct { int nb_connect; int query; } plan_t;
+typedef struct { int real; int confirm; int applied; stage_t stage; int err; } outcome_t;
+
+static int tuya_run(const char *dps_fixed, int saved, int known_real, plan_t plan, outcome_t *out) {
     static const unsigned char *key = (const unsigned char *)LAMP_KEY;
     unsigned char client_nonce[16], server_nonce[16], sess_key[16];
     unsigned char frame[MAX_FRAME], plain[MAX_FRAME], tmp[16];
     unsigned char hm[32], srv_hmac[32];
     struct sockaddr_in addr;
-    struct timeval tv;
-    int sock, n, i, result = 0, got_resp = 0, real = -1, confirm = -1, applied = -1;
+    int sock, n, i, result = 0, got_resp = 0, real = known_real, confirm = -1, applied = -1;
     uint32_t seq = 3;
     char dpsbuf[96];
     const char *dps_body = dps_fixed;
     uint32_t cmd = 0;
+    stage_t st;
+    int cerr = 0;
+    unsigned a, b, c, d;
 
-    lg("Peticion: %s | IP %s:%d | consulta de estado: %s", dps_fixed ? dps_fixed : "toggle", LAMP_IP, LAMP_PORT, use_query ? "si" : "no");
-    *real_out = -1; *confirm_out = -1; *applied_out = -1;
+    out->real = -1; out->confirm = -1; out->applied = -1; out->stage = ST_PROTO; out->err = 0;
+    g_rx_ms = RX_FIRST_MS;
 
-    n = netInitialize();
-    lg("netInitialize() = %d", n);
+    lg("Peticion: %s | %s:%d", dps_fixed ? dps_fixed : "toggle", LAMP_IP, LAMP_PORT);
 
-    sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (sock < 0) {
-        lg("ERROR: socket() fallo (%d)", sock);
-        netDeinitialize();
+    if (sscanf(LAMP_IP, "%u.%u.%u.%u", &a, &b, &c, &d) != 4 || a > 255 || b > 255 || c > 255 || d > 255) {
+        lg("ERROR: LAMP_IP invalida: \"%s\"", LAMP_IP);
+        out->stage = ST_NOSOCK;
         return 0;
     }
 
-    g_recv_ms = 2000;
-    tv.tv_sec = RCV_SEC;
-    tv.tv_usec = RCV_USEC;
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(LAMP_PORT);
-    {
-        /* IP "a.b.c.d" parseada a mano (no dependemos de inet_pton en la PS3) */
-        unsigned a, b, c, d;
-        if (sscanf(LAMP_IP, "%u.%u.%u.%u", &a, &b, &c, &d) != 4 || a > 255 || b > 255 || c > 255 || d > 255) {
-            lg("ERROR: LAMP_IP invalida: \"%s\"", LAMP_IP);
-            goto done;
-        }
-        addr.sin_addr.s_addr = htonl((a << 24) | (b << 16) | (c << 8) | d);
-        lg("Destino: %u.%u.%u.%u:%d", a, b, c, d, LAMP_PORT);
+    sock = socket(PF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (sock < 0) {
+        lg("ERROR: socket() fallo (ret=%d errno=%d) - ¿netInitialize fallo?", sock, errno);
+        out->stage = ST_NOSOCK; out->err = errno;
+        return 0;
     }
 
-    if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        lg("ERROR: connect() fallo - lampara apagada/IP incorrecta/otra app conectada (la bombilla acepta pocas conexiones TCP)");
+    memset(&addr, 0, sizeof(addr));
+#ifdef LAMP_PS3
+    addr.sin_len = sizeof(addr); /* OBLIGATORIO en la PS3 (pila BSD): con sin_len=0 connect() falla */
+#endif
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(LAMP_PORT);
+    addr.sin_addr.s_addr = htonl((a << 24) | (b << 16) | (c << 8) | d);
+    lg("Destino: %u.%u.%u.%u:%d (sin_len=%u)", a, b, c, d, LAMP_PORT,
+#ifdef LAMP_PS3
+       (unsigned)addr.sin_len
+#else
+       0u
+#endif
+    );
+
+    st = do_connect(sock, &addr, plan.nb_connect, &cerr);
+    if (st != ST_OK) {
+        lg("ERROR: connect() %s (errno/so_error=%d) - lampara apagada, IP incorrecta o la bombilla ya tiene su conexion ocupada (cerra index.py y la app Tuya)",
+           st == ST_CONN_TIMEOUT ? "sin respuesta (plazo vencido)" : "fallo", cerr);
+        out->stage = st; out->err = cerr;
         goto done;
     }
     lg("TCP conectado");
+    set_nonblock(sock, 1); /* I/O sin bloqueo: los plazos los controla recv_all/send_all */
 
     /* ---- Paso 1: cmd 0x03, client_nonce, clave = local_key ---- */
     make_random(client_nonce, 16, "nonce");
     n = build_frame(frame, sizeof(frame), 1, CMD_SESS_KEY_START, key, client_nonce, 16);
     if (n < 0) { lg("ERROR: build paso 1 (%d)", n); goto done; }
     lg_hex("TX paso1 (cmd 0x03)", frame, (size_t)n);
-    if (send_all(sock, frame, (size_t)n) != 0) { lg("ERROR: send paso 1"); goto done; }
+    if (send_all(sock, frame, (size_t)n) != 0) { lg("ERROR: send paso 1 (%s, errno=%d)", net_err_txt(), g_net_err); goto done; }
 
     /* ---- Paso 2: respuesta cmd 0x04 ---- */
-    n = -1;
     for (i = 0; i < 4; i++) {
         int pl;
         n = recv_frame(sock, frame, sizeof(frame));
         if (n < 0) {
-            lg("ERROR: sin respuesta valida al paso 1 (recv_frame=%d). La lampara no contesto: ¿version 3.5 real? ¿key correcta?", n);
+            lg("ERROR: sin respuesta valida al paso 1 (recv_frame=%d: %s, errno=%d)", n, net_err_txt(), g_net_err);
             goto done;
         }
         lg_hex("RX", frame, (size_t)n);
@@ -393,7 +523,7 @@ static int tuya_run(const char *dps_fixed, int saved, int use_query, int *real_o
     n = build_frame(frame, sizeof(frame), 2, CMD_SESS_KEY_FINISH, key, srv_hmac, 32);
     if (n < 0) { lg("ERROR: build paso 3 (%d)", n); goto done; }
     lg_hex("TX paso3 (cmd 0x05)", frame, (size_t)n);
-    if (send_all(sock, frame, (size_t)n) != 0) { lg("ERROR: send paso 3"); goto done; }
+    if (send_all(sock, frame, (size_t)n) != 0) { lg("ERROR: send paso 3 (%s)", net_err_txt()); goto done; }
 
     /* ---- Clave de sesion: GCM(local_key, iv=client_nonce[0:12]) de (cn ^ sn), solo ciphertext ---- */
     for (i = 0; i < 16; i++) tmp[i] = client_nonce[i] ^ server_nonce[i];
@@ -404,43 +534,45 @@ static int tuya_run(const char *dps_fixed, int saved, int use_query, int *real_o
     lg("Clave de sesion derivada");
 
     /* ---- Consulta del estado REAL (cmd 0x10, payload "{}", sin cabecera 3.5) ---- */
-    if (use_query) {
+    if (plan.query) {
+        int q_ok = 0;
         n = build_frame(frame, sizeof(frame), seq++, CMD_DP_QUERY_NEW, sess_key,
                         (const unsigned char *)"{}", 2);
         if (n < 0 || send_all(sock, frame, (size_t)n) != 0) {
-            lg("aviso: no pude enviar la consulta de estado");
+            lg("aviso: no pude enviar la consulta de estado (%s)", net_err_txt());
             goto done;
-        } else {
-            int q_ok = 0;
-            lg_hex("TX consulta (cmd 0x10)", frame, (size_t)n);
-            for (i = 0; i < 4; i++) {
-                int pl, v;
-                n = recv_frame(sock, frame, sizeof(frame));
-                if (n < 0) { lg("sin respuesta de estado (recv_frame=%d)", n); break; }
-                pl = open_frame(frame, (size_t)n, sess_key, plain, sizeof(plain) - 1, &cmd, NULL);
-                if (pl < 0) { lg("RX no autentica con clave de sesion (%d)", pl); continue; }
-                plain[pl] = 0;
-                lg("RX cmd=0x%02x texto: %s", (unsigned)cmd, frame_text(plain, pl));
-                v = parse_dp20(frame_text(plain, pl));
-                if (v >= 0) real = v;
-                if (cmd == CMD_DP_QUERY_NEW) { q_ok = 1; break; }
-            }
-            if (!q_ok) {
-                /* Sin respuesta: la conexion probablemente murio. Se aborta para reintentar sin consulta. */
-                lg("la lampara no respondio a la consulta de estado -> se reintenta sin consulta");
-                goto done;
-            }
+        }
+        lg_hex("TX consulta (cmd 0x10)", frame, (size_t)n);
+        for (i = 0; i < 4; i++) {
+            int pl, v;
+            n = recv_frame(sock, frame, sizeof(frame));
+            if (n < 0) { lg("sin respuesta de estado (recv_frame=%d: %s)", n, net_err_txt()); break; }
+            pl = open_frame(frame, (size_t)n, sess_key, plain, sizeof(plain) - 1, &cmd, NULL);
+            if (pl < 0) { lg("RX no autentica con clave de sesion (%d)", pl); continue; }
+            plain[pl] = 0;
+            lg("RX cmd=0x%02x texto: %s", (unsigned)cmd, frame_text(plain, pl));
+            v = parse_dp20(frame_text(plain, pl));
+            if (v >= 0) real = v;
+            if (cmd == CMD_DP_QUERY_NEW) { q_ok = 1; break; }
+        }
+        if (!q_ok) {
+            /* Sin respuesta: la conexion probablemente murio. Se aborta para reintentar sin consulta. */
+            lg("la lampara no respondio a la consulta de estado -> se reintenta sin consulta");
+            out->real = real;
+            goto done;
         }
     }
-    *real_out = real;
+    out->real = real;
     if (!dps_fixed) {
         int base = (real >= 0) ? real : saved;
         applied = base ? 0 : 1;
         snprintf(dpsbuf, sizeof(dpsbuf), "\"20\":%s", applied ? "true" : "false");
         dps_body = dpsbuf;
-        lg("Estado lampara: %s | guardado: %d | -> %s", real >= 0 ? (real ? "ENCENDIDA (real)" : "APAGADA (real)") : "desconocido", saved, applied ? "ENCENDER" : "APAGAR");
+        lg("Estado lampara: %s | guardado: %d | -> %s",
+           real >= 0 ? (real ? "ENCENDIDA (real)" : "APAGADA (real)") : "desconocido", saved,
+           applied ? "ENCENDER" : "APAGAR");
     }
-    *applied_out = applied;
+    out->applied = applied;
 
     /* ---- Paso 4: cmd 0x0D con el DP, cifrado con la clave de sesion ---- */
     {
@@ -459,8 +591,9 @@ static int tuya_run(const char *dps_fixed, int saved, int use_query, int *real_o
         n = build_frame(frame, sizeof(frame), seq++, CMD_CONTROL_NEW, sess_key, body, 15 + (size_t)jlen);
         if (n < 0) { lg("ERROR: build comando (%d)", n); goto done; }
         lg_hex("TX comando (cmd 0x0D)", frame, (size_t)n);
-        if (send_all(sock, frame, (size_t)n) != 0) { lg("ERROR: send comando"); goto done; }
+        if (send_all(sock, frame, (size_t)n) != 0) { lg("ERROR: send comando (%s)", net_err_txt()); goto done; }
         result = 1;
+        out->stage = ST_OK;
         lg("Comando enviado");
     }
 
@@ -468,7 +601,7 @@ static int tuya_run(const char *dps_fixed, int saved, int use_query, int *real_o
     for (i = 0; i < 3; i++) {
         int pl, v;
         n = recv_frame(sock, frame, sizeof(frame));
-        if (n < 0) { lg("sin mas respuestas (recv_frame=%d)", n); break; }
+        if (n < 0) { lg("sin mas respuestas (%s)", net_err_txt()); break; }
         lg_hex("RX", frame, (size_t)n);
         pl = open_frame(frame, (size_t)n, sess_key, plain, sizeof(plain) - 1, &cmd, NULL);
         if (pl < 0) { lg("RX no autentica con clave de sesion (%d)", pl); continue; }
@@ -477,14 +610,14 @@ static int tuya_run(const char *dps_fixed, int saved, int use_query, int *real_o
         got_resp = 1;
         v = parse_dp20(frame_text(plain, pl));
         if (v >= 0) { confirm = v; break; }
-        g_recv_ms = 300; /* ya hubo respuesta: no esperar de mas por el push */
+        g_rx_ms = RX_PUSH_MS; /* ya hubo respuesta: no esperar de mas por el push */
     }
     if (got_resp) result = 2;
-    *confirm_out = confirm;
+    out->confirm = confirm;
 
 done:
+    shutdown(sock, SHUT_RDWR);
     close(sock);
-    netDeinitialize();
     return result;
 }
 
@@ -505,6 +638,7 @@ static const modo_t MODOS[] = {
     {"violeta",  "\"20\":true,\"21\":\"colour\",\"24\":\"011d03e803e8\"", 1},
     {"blanco",   "\"20\":true,\"21\":\"white\",\"22\":1000,\"23\":500", 1},
     {"brillo20", "\"22\":200", -1},
+    {"brillo100", "\"22\":1000", -1},
     {"prender",  "\"20\":true", 1},
     {"apagar",   "\"20\":false", 0},
 };
@@ -574,6 +708,7 @@ static void actualizar_xml_xmb(int encendida) {
         {"lamp_verde",   "Verde",                 "Color verde",              "verde"},
         {"lamp_blanco",  "Blanco Normal",         "Blanco neutro al 100%",    "blanco"},
         {"lamp_b20",     "Brillo 20%",            "Baja el brillo al 20%",    "brillo20"},
+        {"lamp_b100",    "Brillo 100%",           "Sube el brillo al 100%",   "brillo100"},
     };
     size_t i;
     FILE *f = fopen(XML_FILE, "w");
@@ -664,14 +799,33 @@ int main(int argc, char *argv[]) {
     }
 
     if (es_toggle || dps) {
-        /* Intento 1 con consulta de estado real; si falla, intento 2 sin consulta
-         * (por si la lampara no soporta la consulta). */
-        for (att = 0; att < 2; att++) {
-            r = tuya_run(dps, actual, att == 0, &real, &confirm, &applied);
+        /* Plan de intentos (otras formas de hablar con la lampara si una falla):
+         *   1) conexion no bloqueante + consulta del estado real
+         *   2) conexion no bloqueante, sin consulta (por si la lampara no soporta la consulta)
+         *   3) connect() bloqueante clasico, sin consulta (por si SO_NBIO/poll no funcionan) */
+        static const plan_t PLAN[3] = { {1, 1}, {1, 0}, {0, 0} };
+        int netret = netInitialize();
+        lg("netInitialize() = %d", netret);
+        att = 0;
+        while (att < 3) {
+            outcome_t o;
+            lg("--- intento %d/3: conexion %s, consulta de estado %s ---", att + 1,
+               PLAN[att].nb_connect ? "no bloqueante" : "bloqueante", PLAN[att].query ? "si" : "no");
+            r = tuya_run(dps, actual, real, PLAN[att], &o);
+            if (o.real >= 0) real = o.real;
+            if (o.confirm >= 0) confirm = o.confirm;
+            if (o.applied >= 0) applied = o.applied;
             if (r >= 1) break;
-            lg("Intento %d fallo", att + 1);
+            lg("Intento %d fallo (etapa=%d errno=%d)", att + 1, (int)o.stage, o.err);
+            if (o.stage == ST_CONN_TIMEOUT || o.stage == ST_NOSOCK) {
+                lg("La lampara no esta alcanzable (o la configuracion es invalida): no se reintenta");
+                break;
+            }
+            if (o.stage == ST_CONN_ERR && PLAN[att].nb_connect && errno_api_misuse(o.err)) att = 2;
+            else att++;
             usleep(300000);
         }
+        netDeinitialize();
         if (es_toggle) nuevo = applied;
         if (r >= 1) {
             if (confirm >= 0) final_estado = confirm;      /* lo que informo la lampara */
